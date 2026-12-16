@@ -7,6 +7,9 @@ on:
     tags:
       - "v*.*.*"
 
+# Aucun droit par défaut : chaque job déclare seulement ce dont il a besoin.
+permissions: {}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/vincitasks
@@ -17,6 +20,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      image: ${{ steps.ref.outputs.image }}
 
     steps:
       - name: Checkout repository
@@ -42,6 +48,7 @@ jobs:
             type=semver,pattern={{version}}
 
       - name: Build and push container image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -52,3 +59,77 @@ jobs:
             APP_VERSION=${{ steps.meta.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Compute immutable image reference
+        id: ref
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          IMAGE_NAME_LC="${IMAGE_NAME,,}"
+          echo "image=${REGISTRY}/${IMAGE_NAME_LC}@${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  deploy-recette:
+    needs: image
+    runs-on: ubuntu-latest
+    environment: recette
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Deploy by digest
+        run: bash scripts/deploy.sh recette "${{ needs.image.outputs.image }}"
+
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh "${{ needs.image.outputs.version }}"
+
+  deploy-production:
+    needs: [image, deploy-recette]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Deploy by digest
+        run: bash scripts/deploy.sh production "${{ needs.image.outputs.image }}"
+
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh "${{ needs.image.outputs.version }}"
+
+      - name: Deployment summary
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          VERSION: ${{ needs.image.outputs.version }}
+        run: |
+          {
+            echo "## Déploiement en production"
+            echo ""
+            echo "| Élément | Valeur |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Auteur | @${GITHUB_ACTOR} |"
+          } >> "$GITHUB_STEP_SUMMARY"
