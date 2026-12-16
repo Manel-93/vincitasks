@@ -1,4 +1,3 @@
-cat << 'EOF' > .github/workflows/cd.yml
 name: CD
 
 on:
