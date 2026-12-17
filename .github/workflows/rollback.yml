@@ -1,0 +1,79 @@
+name: Rollback production
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version à redéployer en production (ex. 1.0.0)"
+        required: true
+        type: string
+
+# Aucun droit par défaut : le job déclare seulement ce dont il a besoin.
+permissions: {}
+
+# Jamais deux déploiements en production en même temps.
+concurrency:
+  group: rollback-production
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull image (fail explicitly if missing)
+        id: pull
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          IMAGE="${REGISTRY}/${GITHUB_REPOSITORY,,}:${VERSION}"
+          echo "Image demandée : ${IMAGE}"
+          if ! docker pull "${IMAGE}"; then
+            echo "::error title=Image introuvable::L'image ${IMAGE} n'existe pas sur GHCR. Vérifiez la version (format 1.2.3, sans 'v')."
+            exit 1
+          fi
+          DIGEST_REF=$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}")
+          echo "Référence immuable : ${DIGEST_REF}"
+          echo "image=${DIGEST_REF}" >> "$GITHUB_OUTPUT"
+          echo "started=$(date -u +%H:%M:%S)" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy previous version
+        run: bash scripts/deploy.sh production "${{ steps.pull.outputs.image }}"
+
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh "${{ inputs.version }}"
+
+      - name: Rollback summary
+        env:
+          IMAGE: ${{ steps.pull.outputs.image }}
+          VERSION: ${{ inputs.version }}
+          STARTED: ${{ steps.pull.outputs.started }}
+        run: |
+          {
+            echo "## Retour arrière en production"
+            echo ""
+            echo "| Élément | Valeur |"
+            echo "|---|---|"
+            echo "| Version restaurée | \`${VERSION}\` |"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Déclenché par | @${GITHUB_ACTOR} |"
+            echo "| Début du déploiement (après approbation) | ${STARTED} UTC |"
+            echo "| Test de fumée réussi | $(date -u +%H:%M:%S) UTC |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -101,6 +101,18 @@ Analyse : au premier passage avec cache, la durée ne change pas (4 s) : le cach
   - L'utilisateur non-root ne peut pas écrire dans le répertoire de l'application : il a fallu déplacer la base SQLite dans `/tmp` et donner les droits avec `chown`.
   - Les dépendances installées avec `--prefix=/install` ne sont pas trouvées automatiquement : il a fallu compléter `PATH` et `PYTHONPATH` dans l'étape finale.
 
+### Première version `v1.0.0` (étape 4)
+
+- Tag `v1.0.0` posé sur `main` (commit `a10d7d9`) et poussé : le workflow CD a publié l'image avec les tags `1.0.0` et `sha-a10d7d9`.
+- Digest de l'image `1.0.0` :
+
+```
+ghcr.io/manel-93/vincitasks@sha256:f7c95d0a20b7fc0fe12b8a7a1b0a7a9a68221d44684ebd0fc259488508a98af5
+```
+
+- **Tag ou digest** : un tag (`1.0.0`, `latest`) est une étiquette lisible et **mobile**, qu'on peut à tout moment repousser vers une autre image. Le digest `sha256:` est l'empreinte cryptographique du contenu de l'image. Il est donc **immuable** et garantit qu'on déploie exactement les octets construits et testés.
+- Remarque : l'image `1.0.0` pèse 1,64 GB, car elle a été construite avant que le `Dockerfile` soit repassé en `python:3.12-slim` (correction faite dans la PR #11). Les images suivantes font 200 MB.
+
 ## TP 2B – Déploiement continu en recette et en production (`feat/deploiement-continu`)
 
 ### Environnements GitHub (étape 5)
@@ -160,5 +172,63 @@ Après fusion de la PR : `image` → `deploy-recette` (automatique) → `deploy-
 - Difficultés rencontrées :
   - Le job `deploy-production` attend une approbation humaine. Tant qu'elle n'est pas donnée, le run reste « Waiting ». C'est voulu : c'est le contrôle des changements avant la production.
   - Le test de fumée doit tolérer le temps de démarrage du conteneur. Les premières requêtes échouent (`Empty reply from server`) avant que gunicorn écoute, d'où la boucle de 20 tentatives.
+
+## TP 2C – Release versionnée et retour arrière (`feat/release-rollback`)
+
+### Release automatique (étape 8)
+
+Un job `release` a été ajouté à `cd.yml` :
+
+- `needs: deploy-production` : une release n'est créée que pour une version **réellement déployée et validée en production**.
+- `if: startsWith(github.ref, 'refs/tags/v')` : le job ne tourne que sur un tag de version, jamais sur un simple push dans `main`.
+- Seule permission : `contents: write`, nécessaire pour créer la release. Le job n'a aucun accès aux packages.
+- La commande `gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag` génère les notes de version à partir des PR fusionnées depuis le tag précédent. `--verify-tag` fait échouer la commande si le tag n'existe pas sur le dépôt.
+- `GH_REPO` est fourni au job : sans `checkout`, la CLI `gh` ne peut pas deviner le dépôt.
+
+**Pourquoi `v1.1.0` est un incrément mineur** : selon le versionnement sémantique (MAJEUR.MINEUR.CORRECTIF), on incrémente le MINEUR quand on ajoute une fonctionnalité **compatible avec l'existant**. Le champ `priorite` est une nouveauté de ce type. Il est optionnel à la création d'une tâche (valeur par défaut `normale`, colonne `DEFAULT 'normale'` en base), donc un client qui appelle `POST /tasks` avec seulement `title` fonctionne exactement comme avant. Les réponses gagnent un champ, sans qu'aucun champ ne soit retiré ou renommé. Ce n'est pas un correctif (qui donnerait `1.0.1`), car on ajoute une fonctionnalité. Ce n'est pas non plus une version majeure (`2.0.0`), car rien ne casse pour les clients existants.
+
+Publication :
+
+```bash
+git switch main && git pull
+git tag -a v1.1.0 -m "Champ priorité, déploiement continu et release automatique"
+git push origin v1.1.0
+```
+
+- Capture de la release `v1.1.0` :
+
+<!-- TODO : ajouter la capture docs/captures/11-release-v1.1.0.png -->
+
+### Workflow de retour arrière `rollback.yml` (étape 9)
+
+- Déclenché manuellement (`workflow_dispatch`), avec une entrée **obligatoire** `version` (format `1.0.0`, sans `v`).
+- `environment: production` : le retour arrière passe par la **même approbation** qu'un déploiement normal. On ne contourne pas le contrôle des changements, même en urgence.
+- Permissions minimales : `contents: read` (scripts) et `packages: read` (tirer l'image). Aucun droit par défaut (`permissions: {}`).
+- **Échec explicite** si la version n'existe pas : `docker pull ghcr.io/manel-93/vincitasks:<version>`. En cas d'échec, une annotation `::error::` « Image introuvable » apparaît et le job s'arrête avant de toucher la production.
+- Une fois l'image tirée, le tag est converti en **référence par digest** (`RepoDigests`), puis la production est redéployée **par digest** avec `scripts/deploy.sh`, comme dans `cd.yml`.
+- Le test de fumée vérifie que `/health` renvoie bien la version demandée.
+- Un résumé (version, image, auteur, heure de début et heure du test de fumée réussi) est écrit dans `$GITHUB_STEP_SUMMARY`, ce qui aide à mesurer le temps de restauration.
+- `concurrency: rollback-production` : deux retours arrière ne peuvent pas s'exécuter en même temps.
+- Vérification locale du scénario : `docker pull ghcr.io/manel-93/vincitasks:1.0.0`, puis `deploy.sh` par digest et `smoke-test.sh 1.0.0` → succès. `docker pull ...:9.9.9` échoue avec `not found`, ce qui déclenche l'échec explicite.
+
+### Exercice d'incident (étape 10)
+
+Scénario : la `1.1.0` est déclarée défectueuse par le support, retour à la `1.0.0`.
+
+| Étape | Heure |
+|---|---|
+| Décision de revenir à la 1.0.0 | <!-- TODO hh:mm:ss --> |
+| Lancement de *Rollback production* avec `1.0.0` | <!-- TODO hh:mm:ss --> |
+| Approbation donnée | <!-- TODO hh:mm:ss --> |
+| Test de fumée réussi | <!-- TODO hh:mm:ss --> |
+| **Temps de restauration (décision → test de fumée réussi)** | <!-- TODO --> |
+
+<!-- TODO : ajouter la capture docs/captures/12-rollback-resume.png -->
+
+**Idées pour réduire le temps de restauration :**
+
+1. **Ne pas reconstruire ni retélécharger au moment de l'incident.** Toutes les versions sont déjà publiées sur GHCR. Garder l'image précédente en cache sur la cible, ou mieux, garder l'ancienne version prête à côté de la nouvelle (déploiement **blue/green**), réduit le retour arrière à une bascule de trafic de quelques secondes, au lieu d'un `docker pull` puis d'un démarrage.
+2. **Réduire l'attente humaine, qui est le poste le plus long.** Désigner plusieurs approbateurs d'astreinte dans l'environnement `production` (le premier disponible valide), et préparer une procédure d'incident écrite (qui décide, quelle version viser), pour lancer le workflow immédiatement après la décision.
+3. Bonus : **automatiser la détection et le retour arrière.** Si le test de fumée post-déploiement échoue en production, le pipeline peut relancer automatiquement la version précédente (récupérée depuis la dernière release). Le temps entre la panne et la restauration ne dépend alors plus d'un signalement du support.
 
 
