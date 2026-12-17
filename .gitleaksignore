@@ -1,0 +1,10 @@
+# Secrets révoqués : ils restent dans l'historique Git, mais ne sont plus valides.
+# Chaque entrée = empreinte (champ « Fingerprint » de gitleaks) + date de révocation.
+
+# STORAGE_SECRET_ACCESS_KEY (app/config.py:10), introduite dans le commit de départ.
+# Révoquée le 2026-12-17, remplacée par une variable d'environnement.
+0c5e1e1860a3b1656500ce2e89211b4e0ffd81d6:app/config.py:generic-api-key:10
+
+# STORAGE_ACCESS_KEY_ID (app/config.py:9), même commit de départ : signalé selon la version de gitleaks.
+# Révoqué le 2026-12-17 avec la clé secrète associée.
+0c5e1e1860a3b1656500ce2e89211b4e0ffd81d6:app/config.py:aws-access-token:9

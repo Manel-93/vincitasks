@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # Dépendances Python (requirements.txt, requirements-dev.txt)
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Actions utilisées dans les workflows (met aussi à jour les SHA épinglés)
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Image de base du Dockerfile (python:3.12-slim)
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
