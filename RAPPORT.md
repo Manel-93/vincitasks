@@ -447,7 +447,23 @@ Status checks ajoutés au ruleset `main` : `Secrets (gitleaks)`, `Bandit`, `SCA 
 
 Lancé sur le code actuel, le workflow **échoue**, comme attendu :
 
-<!-- TODO : capture du run Security en échec → docs/captures/21-security-echec.png -->
+Run **Security #16** sur la PR #26 (commit `58e9679`) : **Failure** en 47 s.
+
+| Job | Résultat | Étape en échec |
+|---|---|---|
+| Secrets (gitleaks) | ✅ | – (les secrets révoqués sont couverts par `.gitleaksignore`) |
+| SAST (Semgrep) | ✅ | – (job de rapport, non bloquant par conception) |
+| Bandit | ❌ | `Bandit scan` |
+| SCA (pip-audit + Trivy) | ❌ | `pip-audit` (l'étape Trivy `fs` est passée) |
+| Image (Trivy + SBOM) | ❌ | `Trivy image scan` (le SBOM a été généré et archivé avant) |
+
+![Run Security #16 sur la PR #26 : Bandit, SCA et Image en échec, Secrets et SAST en succès](docs/captures/21-security-echec.png)
+
+**Constat sur le job SCA** : c'est **pip-audit** qui bloque. Trivy `fs`, réglé sur `HIGH,CRITICAL` avec `ignore-unfixed`, n'a rien trouvé de bloquant dans `requirements.txt`, car la plupart des 14 vulnérabilités sont de sévérité moyenne. pip-audit, lui, échoue dès qu'une vulnérabilité est connue, quelle que soit sa sévérité. Les deux outils n'appliquent donc pas le même seuil : pip-audit est plus strict que la règle R3, ce qui va dans le sens de la sécurité, mais pourrait bloquer pour une vulnérabilité faible.
+
+**Avertissements relevés dans le run** (non bloquants) :
+- *CodeQL Action v3 will be deprecated in December 2026* : `github/codeql-action/upload-sarif` doit passer en **v4** ;
+- plusieurs actions épinglées (`checkout`, `setup-python`, `upload-artifact`, `gitleaks-action`, `upload-sarif`) ciblent **Node.js 20**, désormais déprécié, et sont forcées en Node 24. Les mises à jour proposées par Dependabot (écosystème `github-actions`) régleront ce point.
 
 #### Bandit (`--severity-level medium`) – 3 problèmes bloquants
 
