@@ -1,0 +1,36 @@
+# .trivyignore – Exceptions de sécurité acceptées (PSSI, règle R8)
+#
+# Règles d'usage :
+#   - une exception = une vulnérabilité précise (identifiant CVE / GHSA), jamais un paquet entier ;
+#   - chaque exception est commentée : paquet concerné, justification, mesure compensatoire,
+#     validé par, date de validation ;
+#   - durée de validité de 30 jours MAXIMUM (règle R8), portée par le suffixe exp:AAAA-MM-JJ.
+#     Trivy n'applique plus l'exception après cette date : la vulnérabilité redevient bloquante
+#     et l'exception doit être réexaminée (correctif disponible ? risque toujours acceptable ?) ;
+#   - tout ajout ou toute prolongation passe par une pull request relue (contrôle des changements).
+#
+# Rappel : le pipeline utilise ignore-unfixed: true. Une vulnérabilité SANS correctif ne bloque
+# donc pas. Ce fichier sert aux vulnérabilités qui ONT un correctif, mais que l'on ne peut pas
+# appliquer tout de suite (régression, incompatibilité, correctif pas encore dans l'image de base).
+#
+# État au 2026-12-18 : aucune exception active. Les dépendances Python ont été mises à jour
+# (étape 10, pip-audit sans résultat). L'entrée ci-dessous est FICTIVE : elle illustre le format
+# attendu et reste commentée pour ne masquer aucune vulnérabilité réelle. Si le scan de l'image
+# remonte une vulnérabilité Debian dont le correctif ne peut pas être appliqué, elle sera ajoutée
+# ici au même format.
+
+# ---------------------------------------------------------------------------------------------
+# EXEMPLE FICTIF – ne pas décommenter
+# Identifiant     : CVE-2026-99999 (fictif)
+# Paquet          : libexemple 1.2.3-1 (paquet Debian de l'image de base python:3.12-slim)
+# Sévérité        : HIGH – correctif disponible en 1.2.4-1, pas encore publié dans l'image de base
+# Justification   : la faille concerne le module LDAP de libexemple, que VinciTasks n'utilise pas
+#                   (aucun appel LDAP, bibliothèque chargée uniquement en dépendance de l'OS).
+# Mesure compensatoire : pas d'accès réseau sortant vers un annuaire depuis le conteneur ;
+#                   reconstruction de l'image dès la publication de python:3.12-slim corrigée
+#                   (Dependabot surveille l'image de base).
+# Validé par      : RSSI (nom) – responsable applicatif VinciTasks (nom)
+# Date de validation : 2026-12-18
+# Expiration      : 2027-01-17 (validation + 30 jours, règle R8)
+# CVE-2026-99999 exp:2027-01-17
+# ---------------------------------------------------------------------------------------------
