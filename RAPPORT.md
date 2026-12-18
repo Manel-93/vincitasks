@@ -217,15 +217,27 @@ git push origin v1.1.0
 
 Scénario : la `1.1.0` est déclarée défectueuse par le support, retour à la `1.0.0`.
 
-| Étape | Heure |
-|---|---|
-| Décision de revenir à la 1.0.0 | <!-- TODO hh:mm:ss --> |
-| Lancement de *Rollback production* avec `1.0.0` | <!-- TODO hh:mm:ss --> |
-| Approbation donnée | <!-- TODO hh:mm:ss --> |
-| Test de fumée réussi | <!-- TODO hh:mm:ss --> |
-| **Temps de restauration (décision → test de fumée réussi)** | <!-- TODO --> |
+Heures en heure de Paris (UTC+1). Le résumé du workflow les affiche en UTC.
 
-<!-- TODO : ajouter la capture docs/captures/13-rollback-resume.png -->
+| Étape | Heure | Source |
+|---|---|---|
+| Décision de revenir à la 1.0.0 | ≈ 16:17:25 | Lancement immédiat après la décision |
+| Lancement de *Rollback production* avec `1.0.0` | ≈ 16:17:25 | Début du run (durée totale 55 s) |
+| Approbation donnée, début du déploiement | 16:18:09 | Résumé du run (15:18:09 UTC) |
+| Test de fumée réussi (`/health` renvoie `1.0.0`) | 16:18:17 | Résumé du run (15:18:17 UTC) |
+| **Temps de restauration (décision → test de fumée réussi)** | **≈ 55 s** | |
+
+Décomposition :
+- **≈ 44 s d'attente d'approbation** (lancement → approbation), soit **80 % du temps total** ;
+- **8 s de déploiement technique** (pull de l'image par tag, conversion en digest, `docker run`, test de fumée).
+
+Le run déploie bien l'image `ghcr.io/manel-93/vincitasks@sha256:f7c95d0a20b7fc0fe12b8a7a1b0a7a9a68221d44684ebd0fc259488508a98af5`, c'est-à-dire **exactement le digest de la 1.0.0** relevé au TP 2A. La production est revenue à la version prévue, octet pour octet.
+
+**Limite de la mesure** : ici, la décision, le lancement et l'approbation ont été faits par la même personne, au même poste, en connaissant le scénario à l'avance. Dans un incident réel, il faudrait ajouter le temps de détection, celui de la décision (qui décide, sur quelle version revenir) et le délai pour joindre un approbateur. C'est ce temps humain, et non le déploiement, qui domine le temps de restauration.
+
+![Rollback production #1 : succès en 55 s, job rollback en 28 s](docs/captures/13-rollback-run.png)
+
+![Résumé du rollback : image 1.0.0 par digest, déploiement à 15:18:09 UTC, test de fumée réussi à 15:18:17 UTC](docs/captures/13-rollback-resume.png)
 
 **Idées pour réduire le temps de restauration :**
 
@@ -335,15 +347,23 @@ Les deux outils sont donc **complémentaires** : gitleaks protège l'historique 
 
 - `.github/workflows/security.yml`, job `secrets` (`Secrets (gitleaks)`) : `actions/checkout` avec `fetch-depth: 0` (historique complet), puis `gitleaks/gitleaks-action`. Déclenché sur les PR et les pushs sur `main`.
 - **Le job échoue-t-il alors que les secrets ont été retirés ? Oui.** Retirer les secrets de `config.py` ne modifie que le **dernier** commit. Avec `fetch-depth: 0`, gitleaks analyse **tout l'historique**, et le commit `0c5e1e1` contient toujours la clé `STORAGE_SECRET_ACCESS_KEY`. C'est exactement le comportement voulu : un secret qui a été poussé une fois reste exposé, même s'il n'est plus dans le code.
+- **Résultat en CI** : une fois le `.gitleaksignore` ajouté, le job **Secrets (gitleaks)** passe au vert sur la PR #13 (8 s). Il analyse bien tout l'historique, mais ignore uniquement les deux occurrences révoquées.
+
+![Workflow Security #2 sur la PR #13 : job Secrets (gitleaks) en succès](docs/captures/17-security-gitleaks-pr13.png)
 - **`.gitleaksignore`** : il contient l'empreinte `0c5e1e1860a3b1656500ce2e89211b4e0ffd81d6:app/config.py:generic-api-key:10`, commentée avec la date de révocation (2026-12-17). L'empreinte inclut le SHA du commit : seule **cette** occurrence est ignorée. Si la même clé ou une autre réapparaît dans un nouveau commit, gitleaks la signalera à nouveau. Après ajout, `gitleaks git` → `no leaks found`.
 - **`.pre-commit-config.yaml`** avec le hook `gitleaks` (`rev: v8.21.2`), activé par `pre-commit install`. Il analyse les fichiers indexés **avant** la création du commit : le secret ne quitte jamais le poste du développeur (shift left).
 - Test avec un faux jeton GitHub (`ghp_` suivi de 36 caractères) : le hook est en échec (`Detect hardcoded secrets ... Failed`, règle `github-pat`) et le commit est refusé.
 
 ![Commit refusé par le hook pre-commit gitleaks : faux jeton ghp_ détecté (règle github-pat)](docs/captures/14-precommit-gitleaks-refus.png)
 
+- **Limite constatée : contournement par l'encodage.** Lors d'un premier essai, le faux jeton a été écrit depuis Windows PowerShell 5.1 avec `echo '...' > faux.py`. PowerShell produit alors un fichier **UTF-16**, que Git enregistre comme **binaire** (`faux.py | Bin`). Le hook a affiché `Detect hardcoded secrets....Passed` et **le commit a été accepté**, car gitleaks n'analyse pas les fichiers binaires. Le commit, resté local, a été annulé (`git reset --soft HEAD~1`). Le test a ensuite été refait avec un fichier en ASCII (`Set-Content -Encoding ascii`) : cette fois, le commit a été refusé (capture ci-dessus).
+  Conséquence : le hook pre-commit est une **première barrière**, mais pas une garantie. Il peut aussi être désactivé (`git commit --no-verify`) ou simplement pas installé. Il doit donc être complété par des contrôles **côté serveur**, que le développeur ne peut pas contourner : *Push protection* de GitHub et job gitleaks obligatoire en CI.
+
+![Hook pre-commit contourné : fichier UTF-16 vu comme binaire, commit accepté](docs/captures/14b-precommit-contourne-utf16.png)
+
 - **Settings › Code security** : *Secret Protection* (secret scanning) et *Push protection* activés. GitHub analyse les pushs côté serveur et bloque un push contenant un secret connu, même si le développeur n'a pas installé pre-commit.
 
-<!-- TODO : capture des réglages → docs/captures/15-secret-scanning-push-protection.png -->
+![Settings › Code security : Secret Protection activée et Push protection sur On](docs/captures/15-secret-scanning-push-protection.png)
 
 ### TP 3A · Étape 5 – Durcir les workflows
 
@@ -377,6 +397,11 @@ Appliqué à **tous** les workflows (`ci.yml`, `cd.yml`, `rollback.yml`, `securi
 
   Un tag comme `@v4` peut être déplacé par le mainteneur, ou par un attaquant qui compromet son compte, comme lors de l'attaque `tj-actions/changed-files` en 2025. Un SHA désigne un code précis et immuable. Dependabot (étape 6) proposera les mises à jour de ces SHA.
 - **Aucune expression `${{ github.event... }}` dans un `run:`**. J'ai aussi déplacé dans des variables `env:` les autres expressions qui étaient injectées directement dans les commandes : `needs.image.outputs.*` dans `cd.yml`, et `inputs.version` / `steps.pull.outputs.image` dans `rollback.yml`. Une expression `${{ }}` est remplacée **dans le texte du script avant son exécution** : une valeur contenant `"; curl ... | sh` serait exécutée. Passée par `env:`, elle reste une simple donnée. Seule reste `${{ matrix.python-version }}` dans `ci.yml`, une constante définie dans le workflow lui-même.
+- **Validation** : après fusion de la PR #13, le run **CD #15** s'est déroulé normalement avec les workflows durcis (actions épinglées par SHA, `permissions: {}`, `persist-credentials: false`, variables passées par `env:`) : `image` (22 s) → `deploy-recette` (19 s) → `deploy-production` (11 s, après approbation, avec le secret `SECRET_KEY`). `release` est ignoré, car ce n'est pas un tag. Le durcissement n'a rien cassé.
+
+![Liste des runs CD : CD #15 (fusion de la PR #13) en succès](docs/captures/18-cd-runs-apres-tp3a.png)
+
+![CD #15 : image, deploy-recette, deploy-production en succès, release ignoré (pas de tag)](docs/captures/19-cd-15-workflows-durcis.png)
 
 ### TP 3A · Étape 6 – Dependabot
 
