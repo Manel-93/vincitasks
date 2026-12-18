@@ -414,3 +414,77 @@ Appliqué à **tous** les workflows (`ci.yml`, `cd.yml`, `rollback.yml`, `securi
 PR ouvertes par Dependabot (non fusionnées à ce stade) :
 
 <!-- TODO : lister les PR Dependabot ouvertes + capture docs/captures/16-dependabot-pr.png -->
+
+## TP 3B – Pipeline de sécurité (`feat/pipeline-securite`)
+
+### Étape 7 – `security.yml` complet
+
+**Déclencheurs** : push sur `main`, pull request vers `main`, `schedule` hebdomadaire (`cron: "0 6 * * 1"`, chaque lundi à 6 h UTC) et `workflow_dispatch` (lancement manuel). Le déclenchement planifié est important : une nouvelle CVE peut être publiée sur une dépendance **sans que le code change**. Sans scan régulier, on ne la verrait qu'au prochain commit.
+
+Les 5 jobs tournent **en parallèle** (aucun `needs`) : un problème de dépendance n'empêche pas de voir les problèmes de code, et le pipeline reste rapide.
+
+| Job | Outil | Ce qu'il analyse | Configuration | Bloquant ? | Permissions |
+|---|---|---|---|---|---|
+| `secrets` | gitleaks | Tout l'historique Git | `fetch-depth: 0` | **Oui** | `contents: read` |
+| `sast` | Semgrep (conteneur `semgrep/semgrep`) | Code source | `--config p/python --config p/owasp-top-ten --sarif`, puis `upload-sarif` vers Code scanning | Non (rapport) | `contents: read`, `security-events: write` |
+| `bandit` | Bandit | Code Python (`app`, `wsgi.py`) | `--severity-level medium` | **Oui** | `contents: read` |
+| `sca` | pip-audit + Trivy | Dépendances (`requirements.txt`) | Trivy `fs`, `HIGH,CRITICAL`, `ignore-unfixed: true`, `exit-code: "1"` | **Oui** | `contents: read` |
+| `image` | Trivy + SBOM | Image Docker construite (Debian + Python + dépendances) | Mêmes seuils, SBOM CycloneDX archivé 90 jours | **Oui** | `contents: read` |
+
+Choix de configuration :
+- **Semgrep non bloquant** : sans l'option `--error`, `semgrep scan` renvoie toujours 0. Ses résultats sont envoyés au format **SARIF** dans **Security › Code scanning**, où chaque alerte est suivie (ouverte, corrigée, ignorée avec justification). `upload-sarif` est exécuté avec `if: always()`. Seul ce job reçoit `security-events: write`.
+- **Bandit `--severity-level medium`** : il applique la règle **R4** de la PSSI (« anomalies de sévérité moyenne ou supérieure bloquantes »). Les alertes B105 (sévérité *Low*) sont affichées sans bloquer.
+- **`ignore-unfixed: true`** : seules les vulnérabilités **qui ont un correctif** font échouer le job, ce qui correspond à la règle **R3** (« vulnérabilité haute ou critique *disposant d'un correctif* »). Bloquer sur une faille sans correctif empêcherait toute livraison, sans action possible de l'équipe.
+- **Scan de l'image en plus du scan des dépendances** : le scan `fs` ne voit que `requirements.txt`. Le scan `image` voit aussi les paquets du système (Debian de `python:3.12-slim`) et l'interpréteur Python réellement livrés (règle **R5**).
+- **SBOM généré avant le scan bloquant** : l'inventaire CycloneDX est archivé (`upload-artifact`, `retention-days: 90`) même si le scan échoue ensuite. La preuve de la règle **R6** existe pour chaque build, et la durée de 90 jours répond à la règle **R10**.
+- Toutes les actions sont épinglées par SHA : `github/codeql-action/upload-sarif` (v3.39.7) et `aquasecurity/trivy-action` (v0.36.0) s'ajoutent à la liste du TP 3A.
+
+### Étape 8 – Contrôles obligatoires et problèmes détectés
+
+Status checks ajoutés au ruleset `main` : `Secrets (gitleaks)`, `Bandit`, `SCA (pip-audit + Trivy)` et `Image (Trivy + SBOM)`. Le job `SAST (Semgrep)` n'est pas requis, car c'est un rapport.
+
+<!-- TODO : capture du ruleset avec les nouveaux status checks → docs/captures/20-ruleset-checks-securite.png -->
+
+Lancé sur le code actuel, le workflow **échoue**, comme attendu :
+
+<!-- TODO : capture du run Security en échec → docs/captures/21-security-echec.png -->
+
+#### Bandit (`--severity-level medium`) – 3 problèmes bloquants
+
+| Outil | Règle | Fichier | Sévérité / confiance | Problème |
+|---|---|---|---|---|
+| Bandit | B104 `hardcoded_bind_all_interfaces` (CWE-605) | `wsgi.py:6` | Medium / Medium | `app.run(host="0.0.0.0", port=8000, debug=True)` : serveur de développement exposé sur toutes les interfaces, avec le **débogueur Werkzeug** actif, qui permet d'exécuter du code à distance |
+| Bandit | B608 `hardcoded_sql_expressions` (CWE-89) | `app/routes.py:74` | Medium / Low | Requête construite par concaténation : `"... LIKE '%" + q + "%'"`, donc **injection SQL** via `?q=` |
+| Bandit | B506 `yaml_load` (CWE-20) | `app/routes.py:82` | Medium / High | `yaml.load(..., Loader=yaml.Loader)` : **désérialisation non sûre**. Un document `!!python/object/apply:os.system` exécute une commande sur le serveur |
+
+Les deux alertes B105 (`app/config.py`) ont disparu, puisque les secrets ont été externalisés au TP 3A.
+
+#### pip-audit (`requirements.txt`) – 14 vulnérabilités dans 4 paquets
+
+| Paquet | Version | Identifiant | CVE | Corrigé en | Résumé |
+|---|---|---|---|---|---|
+| Flask | 3.0.3 | PYSEC-2026-2151 | CVE-2026-27205 | 3.1.3 | En-tête `Vary: Cookie` absent lors de l'accès à la session : risque de mise en cache d'une réponse personnelle |
+| Werkzeug | 3.0.3 | PYSEC-2026-1860 / PYSEC-2026-3417 | CVE-2024-49767 | 3.0.6 | Épuisement des ressources lors de l'analyse de `multipart/form-data` (déni de service) |
+| Werkzeug | 3.0.3 | PYSEC-2026-2045 | CVE-2024-49766 | 3.0.6 | `safe_join` contournable avec des chemins UNC (Windows, Python < 3.11) |
+| Werkzeug | 3.0.3 | PYSEC-2026-2046 | CVE-2025-66221 | 3.1.4 | `safe_join` accepte des noms de périphériques Windows |
+| Werkzeug | 3.0.3 | PYSEC-2026-2044 | CVE-2026-21860 | 3.1.5 | Idem, variante avec extension |
+| Werkzeug | 3.0.3 | PYSEC-2026-2320 | CVE-2026-27199 | 3.1.6 | Idem, variante précédée d'un chemin |
+| Werkzeug | 3.0.3 | PYSEC-2026-4312 | CVE-2026-102598 | 3.1.9 | Idem, nouvelle variante |
+| Jinja2 | 3.1.4 | PYSEC-2026-1475 | CVE-2024-56326 | 3.1.5 | Évasion du bac à sable via `str.format` |
+| Jinja2 | 3.1.4 | PYSEC-2026-1472 | CVE-2024-56201 | 3.1.5 | Exécution de code si l'attaquant contrôle le contenu et le nom du template |
+| Jinja2 | 3.1.4 | PYSEC-2026-1471 | CVE-2025-27516 | 3.1.6 | Évasion du bac à sable via le filtre `\|attr` |
+| requests | 2.31.0 | PYSEC-2026-1873 | CVE-2024-35195 | 2.32.0 | `verify=False` conservé pour toute la session : vérification TLS désactivée |
+| requests | 2.31.0 | PYSEC-2026-1872 | CVE-2024-47081 | 2.32.4 | Fuite des identifiants `.netrc` à cause d'une mauvaise analyse d'URL |
+| requests | 2.31.0 | PYSEC-2026-2275 | CVE-2026-25645 | 2.33.0 | Chemin temporaire prévisible dans `extract_zipped_paths()` |
+
+`gunicorn 22.0.0` et `PyYAML 6.0.2` : aucune vulnérabilité connue. Le problème YAML vient de l'**usage** de `yaml.load`, pas de la bibliothèque. C'est pour ça que pip-audit ne le voit pas et que Bandit le voit : SCA et SAST sont complémentaires.
+
+pip-audit ne donne pas la sévérité. Celle-ci est fournie par Trivy, qui ne retient que les vulnérabilités `HIGH` et `CRITICAL` :
+
+#### Trivy `fs` et Trivy `image` – vulnérabilités HIGH / CRITICAL avec correctif
+
+<!-- TODO : reporter depuis les logs des jobs « SCA » et « Image » : paquet, CVE, sévérité, version corrigée (+ paquets Debian pour l'image) -->
+
+#### Semgrep – Security › Code scanning
+
+<!-- TODO : reporter les alertes de Security › Code scanning (règle, fichier, sévérité) + capture docs/captures/22-code-scanning.png -->
