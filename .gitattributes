@@ -1,1 +1,3 @@
 *.sh text eol=lf
+# Règles ZAP : séparateurs tabulation et fins de ligne Unix obligatoires
+*.tsv text eol=lf

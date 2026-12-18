@@ -611,3 +611,30 @@ Légende : ✅ couverte · ⚠️ partiellement couverte · ❌ **non couverte**
 | **R10** | Fixer explicitement la rétention à ≥ 90 jours dans *Settings › Actions*, et exporter périodiquement les preuves (SBOM, SARIF, rapports de scan) vers un stockage externe à conservation contrôlée (bucket avec verrouillage d'objets) |
 
 **Bilan** : 2 règles couvertes (R4, R7), 7 partiellement couvertes (R1, R2, R3, R5, R6, R8, R10) et **1 non couverte (R9)**. Le point faible principal est le **décalage entre ce qui est scanné et ce qui est livré** : les contrôles portent sur le code de la PR et sur une image reconstruite pour le scan, et non sur l'artefact exact publié par `cd.yml`. Le rapprocher (scan, SBOM et signature sur le digest publié) couvrirait d'un coup R3, R5 et R6.
+
+## Jour 4 – DAST, IAST et performance du pipeline (`feat/dast`)
+
+### Étape 1 – DAST avec OWASP ZAP
+
+**`zap-rules.tsv`** (à la racine) : une règle par ligne, au format `identifiant<TAB>FAIL|WARN|IGNORE<TAB>(commentaire)`. Les séparateurs doivent être de **vraies tabulations** : un éditeur qui les remplace par des espaces rend la ligne illisible pour ZAP, et la règle est alors silencieusement ignorée. `.gitattributes` force donc `*.tsv text eol=lf`, comme pour les scripts `.sh` au jour 2 : pas de CRLF introduit par Git sous Windows.
+
+**`.github/workflows/dast.yml`** :
+
+| Élément | Choix | Pourquoi |
+|---|---|---|
+| Déclencheurs | `workflow_run` (`workflows: [CD]`, `types: [completed]`) + `workflow_dispatch` | Scanner chaque version livrée par le CD, ou à la demande |
+| Condition | `if: workflow_dispatch` **ou** `workflow_run.conclusion == 'success'` | Inutile de scanner une version qui n'a pas pu être construite ou déployée |
+| Code scanné | `checkout` sur `github.event.workflow_run.head_sha` | On scanne **exactement le commit livré** par le CD, et non le dernier commit de `main`, qui a pu avancer entre-temps |
+| Recette simulée | `docker build` (`APP_VERSION=dast`), `scripts/deploy.sh dast`, `scripts/smoke-test.sh dast`, puis `POST /tasks` | Mêmes scripts qu'au jour 2. Le test de fumée garantit que ZAP attaque une application **démarrée**. La tâche créée donne à ZAP une réponse contenant des données |
+| Scan | `zap-baseline.py -t http://localhost:8000/tasks -c zap-rules.tsv -r zap-rapport.html -J zap-rapport.json -I` | Scan **passif** (aucune attaque active, durée courte) : `FAIL` fait échouer le job, `WARN` est signalé sans bloquer (`-I`), `IGNORE` est masqué |
+| Image ZAP | `ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1…` (tag `stable` au 2026-12-18) | Même politique que pour les actions (étape 5 du jour 3) : le tag `stable` est reconstruit régulièrement, le digest est immuable |
+| Rapports | `upload-artifact` (`if: always()`, `retention-days: 90`) | Le rapport est disponible **même si le scan échoue**, c'est justement là qu'il est utile. C'est la preuve de R9, conservée 90 jours (R10) |
+| Sécurité du workflow | `permissions: {}` puis `contents: read` ; `persist-credentials: false` ; `timeout-minutes: 15` ; `concurrency` | Moindre privilège (R7). Un scan bloqué ne consomme pas 6 h de runner. Un nouveau CD annule le scan devenu obsolète |
+
+**Contrainte GitHub** : un workflow déclenché par `workflow_run` ou `workflow_dispatch` n'est pris en compte que **s'il existe sur la branche par défaut** (`main`). Le DAST ne pourra donc être lancé qu'une fois `dast.yml` fusionné dans `main`.
+
+**Limite par rapport à R9** : le workflow CD se termine **après** `deploy-production`. Déclenché sur `completed`, le DAST s'exécute donc **après** la mise en production : il **détecte**, mais **n'empêche pas** une version vulnérable d'y arriver. Pour respecter la lettre de R9 (« avant toute mise en production »), il faudrait intégrer le scan comme job de `cd.yml` entre `deploy-recette` et `deploy-production` (`needs: dast`), comme proposé dans la matrice PSSI du jour 3.
+
+#### Alertes du premier scan et décisions
+
+<!-- TODO : après le premier run DAST, reporter chaque alerte du rapport HTML (identifiant, nom, risque, nombre d'URL) et la décision FAIL / WARN / IGNORE justifiée par la PSSI ; capture → docs/captures/26-dast-zap-rapport.png -->

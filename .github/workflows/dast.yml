@@ -1,0 +1,86 @@
+name: DAST
+
+# Tests de sécurité dynamiques (PSSI, règle R9) : l'application est démarrée comme en recette,
+# puis attaquée « de l'extérieur » par OWASP ZAP (scan baseline, passif).
+on:
+  # Après chaque exécution du workflow CD (push sur main ou tag de version).
+  workflow_run:
+    workflows: [CD]
+    types: [completed]
+  # Lancement manuel (Actions › DAST › Run workflow).
+  workflow_dispatch:
+
+# Aucun droit par défaut : le job déclare seulement ce dont il a besoin.
+permissions: {}
+
+# Un seul scan à la fois par branche : un nouveau CD annule le scan devenu obsolète.
+concurrency:
+  group: dast-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zap:
+    name: DAST (OWASP ZAP baseline)
+    # Uniquement si le CD a réussi (ou en lancement manuel).
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      # Sur workflow_run, on scanne exactement le commit que le CD vient de livrer.
+      # Le CD ne se déclenche que sur main et sur les tags : ce code a déjà été relu.
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      # Recette simulée, comme au jour 2 : même Dockerfile, même script de déploiement.
+      - name: Build image
+        run: docker build --build-arg APP_VERSION=dast -t vincitasks:dast .
+
+      - name: Start application (recette simulée)
+        run: bash scripts/deploy.sh dast vincitasks:dast
+
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh dast
+
+      # Une tâche existe : ZAP analyse aussi une réponse contenant des données.
+      - name: Create test task
+        run: |
+          curl -fsS -X POST http://localhost:8000/tasks \
+            -H "Content-Type: application/json" \
+            -d '{"title": "Tâche de test DAST", "priorite": "haute"}'
+
+      # -c zap-rules.tsv : FAIL fait échouer le job, WARN est signalé, IGNORE est masqué.
+      # -I : les WARN ne font pas échouer le job (seules les règles FAIL bloquent).
+      # Image épinglée par digest (tag « stable » au 2026-12-18) : elle ne peut pas changer à notre insu.
+      - name: OWASP ZAP baseline scan
+        run: |
+          chmod a+w "$PWD"
+          docker run --rm --network host -v "$PWD:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c \
+            zap-baseline.py -t http://localhost:8000/tasks -c zap-rules.tsv \
+            -r zap-rapport.html -J zap-rapport.json -I
+
+      # Preuve du contrôle R9, conservée 90 jours (R10), même si le scan échoue.
+      - name: Upload ZAP reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zap-rapport
+          path: |
+            zap-rapport.html
+            zap-rapport.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Application logs
+        if: always()
+        run: docker logs vincitasks-dast || true
+
+      - name: Stop application
+        if: always()
+        run: docker rm -f vincitasks-dast || true
