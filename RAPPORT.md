@@ -217,15 +217,27 @@ git push origin v1.1.0
 
 Scénario : la `1.1.0` est déclarée défectueuse par le support, retour à la `1.0.0`.
 
-| Étape | Heure |
-|---|---|
-| Décision de revenir à la 1.0.0 | <!-- TODO hh:mm:ss --> |
-| Lancement de *Rollback production* avec `1.0.0` | <!-- TODO hh:mm:ss --> |
-| Approbation donnée | <!-- TODO hh:mm:ss --> |
-| Test de fumée réussi | <!-- TODO hh:mm:ss --> |
-| **Temps de restauration (décision → test de fumée réussi)** | <!-- TODO --> |
+Heures en heure de Paris (UTC+1). Le résumé du workflow les affiche en UTC.
 
-<!-- TODO : ajouter la capture docs/captures/13-rollback-resume.png -->
+| Étape | Heure | Source |
+|---|---|---|
+| Décision de revenir à la 1.0.0 | ≈ 16:17:25 | Lancement immédiat après la décision |
+| Lancement de *Rollback production* avec `1.0.0` | ≈ 16:17:25 | Début du run (durée totale 55 s) |
+| Approbation donnée, début du déploiement | 16:18:09 | Résumé du run (15:18:09 UTC) |
+| Test de fumée réussi (`/health` renvoie `1.0.0`) | 16:18:17 | Résumé du run (15:18:17 UTC) |
+| **Temps de restauration (décision → test de fumée réussi)** | **≈ 55 s** | |
+
+Décomposition :
+- **≈ 44 s d'attente d'approbation** (lancement → approbation), soit **80 % du temps total** ;
+- **8 s de déploiement technique** (pull de l'image par tag, conversion en digest, `docker run`, test de fumée).
+
+Le run déploie bien l'image `ghcr.io/manel-93/vincitasks@sha256:f7c95d0a20b7fc0fe12b8a7a1b0a7a9a68221d44684ebd0fc259488508a98af5`, c'est-à-dire **exactement le digest de la 1.0.0** relevé au TP 2A. La production est revenue à la version prévue, octet pour octet.
+
+**Limite de la mesure** : ici, la décision, le lancement et l'approbation ont été faits par la même personne, au même poste, en connaissant le scénario à l'avance. Dans un incident réel, il faudrait ajouter le temps de détection, celui de la décision (qui décide, sur quelle version revenir) et le délai pour joindre un approbateur. C'est ce temps humain, et non le déploiement, qui domine le temps de restauration.
+
+![Rollback production #1 : succès en 55 s, job rollback en 28 s](docs/captures/13-rollback-run.png)
+
+![Résumé du rollback : image 1.0.0 par digest, déploiement à 15:18:09 UTC, test de fumée réussi à 15:18:17 UTC](docs/captures/13-rollback-resume.png)
 
 **Idées pour réduire le temps de restauration :**
 
@@ -335,15 +347,23 @@ Les deux outils sont donc **complémentaires** : gitleaks protège l'historique 
 
 - `.github/workflows/security.yml`, job `secrets` (`Secrets (gitleaks)`) : `actions/checkout` avec `fetch-depth: 0` (historique complet), puis `gitleaks/gitleaks-action`. Déclenché sur les PR et les pushs sur `main`.
 - **Le job échoue-t-il alors que les secrets ont été retirés ? Oui.** Retirer les secrets de `config.py` ne modifie que le **dernier** commit. Avec `fetch-depth: 0`, gitleaks analyse **tout l'historique**, et le commit `0c5e1e1` contient toujours la clé `STORAGE_SECRET_ACCESS_KEY`. C'est exactement le comportement voulu : un secret qui a été poussé une fois reste exposé, même s'il n'est plus dans le code.
+- **Résultat en CI** : une fois le `.gitleaksignore` ajouté, le job **Secrets (gitleaks)** passe au vert sur la PR #13 (8 s). Il analyse bien tout l'historique, mais ignore uniquement les deux occurrences révoquées.
+
+![Workflow Security #2 sur la PR #13 : job Secrets (gitleaks) en succès](docs/captures/17-security-gitleaks-pr13.png)
 - **`.gitleaksignore`** : il contient l'empreinte `0c5e1e1860a3b1656500ce2e89211b4e0ffd81d6:app/config.py:generic-api-key:10`, commentée avec la date de révocation (2026-12-17). L'empreinte inclut le SHA du commit : seule **cette** occurrence est ignorée. Si la même clé ou une autre réapparaît dans un nouveau commit, gitleaks la signalera à nouveau. Après ajout, `gitleaks git` → `no leaks found`.
 - **`.pre-commit-config.yaml`** avec le hook `gitleaks` (`rev: v8.21.2`), activé par `pre-commit install`. Il analyse les fichiers indexés **avant** la création du commit : le secret ne quitte jamais le poste du développeur (shift left).
 - Test avec un faux jeton GitHub (`ghp_` suivi de 36 caractères) : le hook est en échec (`Detect hardcoded secrets ... Failed`, règle `github-pat`) et le commit est refusé.
 
 ![Commit refusé par le hook pre-commit gitleaks : faux jeton ghp_ détecté (règle github-pat)](docs/captures/14-precommit-gitleaks-refus.png)
 
+- **Limite constatée : contournement par l'encodage.** Lors d'un premier essai, le faux jeton a été écrit depuis Windows PowerShell 5.1 avec `echo '...' > faux.py`. PowerShell produit alors un fichier **UTF-16**, que Git enregistre comme **binaire** (`faux.py | Bin`). Le hook a affiché `Detect hardcoded secrets....Passed` et **le commit a été accepté**, car gitleaks n'analyse pas les fichiers binaires. Le commit, resté local, a été annulé (`git reset --soft HEAD~1`). Le test a ensuite été refait avec un fichier en ASCII (`Set-Content -Encoding ascii`) : cette fois, le commit a été refusé (capture ci-dessus).
+  Conséquence : le hook pre-commit est une **première barrière**, mais pas une garantie. Il peut aussi être désactivé (`git commit --no-verify`) ou simplement pas installé. Il doit donc être complété par des contrôles **côté serveur**, que le développeur ne peut pas contourner : *Push protection* de GitHub et job gitleaks obligatoire en CI.
+
+![Hook pre-commit contourné : fichier UTF-16 vu comme binaire, commit accepté](docs/captures/14b-precommit-contourne-utf16.png)
+
 - **Settings › Code security** : *Secret Protection* (secret scanning) et *Push protection* activés. GitHub analyse les pushs côté serveur et bloque un push contenant un secret connu, même si le développeur n'a pas installé pre-commit.
 
-<!-- TODO : capture des réglages → docs/captures/15-secret-scanning-push-protection.png -->
+![Settings › Code security : Secret Protection activée et Push protection sur On](docs/captures/15-secret-scanning-push-protection.png)
 
 ### TP 3A · Étape 5 – Durcir les workflows
 
@@ -377,6 +397,11 @@ Appliqué à **tous** les workflows (`ci.yml`, `cd.yml`, `rollback.yml`, `securi
 
   Un tag comme `@v4` peut être déplacé par le mainteneur, ou par un attaquant qui compromet son compte, comme lors de l'attaque `tj-actions/changed-files` en 2025. Un SHA désigne un code précis et immuable. Dependabot (étape 6) proposera les mises à jour de ces SHA.
 - **Aucune expression `${{ github.event... }}` dans un `run:`**. J'ai aussi déplacé dans des variables `env:` les autres expressions qui étaient injectées directement dans les commandes : `needs.image.outputs.*` dans `cd.yml`, et `inputs.version` / `steps.pull.outputs.image` dans `rollback.yml`. Une expression `${{ }}` est remplacée **dans le texte du script avant son exécution** : une valeur contenant `"; curl ... | sh` serait exécutée. Passée par `env:`, elle reste une simple donnée. Seule reste `${{ matrix.python-version }}` dans `ci.yml`, une constante définie dans le workflow lui-même.
+- **Validation** : après fusion de la PR #13, le run **CD #15** s'est déroulé normalement avec les workflows durcis (actions épinglées par SHA, `permissions: {}`, `persist-credentials: false`, variables passées par `env:`) : `image` (22 s) → `deploy-recette` (19 s) → `deploy-production` (11 s, après approbation, avec le secret `SECRET_KEY`). `release` est ignoré, car ce n'est pas un tag. Le durcissement n'a rien cassé.
+
+![Liste des runs CD : CD #15 (fusion de la PR #13) en succès](docs/captures/18-cd-runs-apres-tp3a.png)
+
+![CD #15 : image, deploy-recette, deploy-production en succès, release ignoré (pas de tag)](docs/captures/19-cd-15-workflows-durcis.png)
 
 ### TP 3A · Étape 6 – Dependabot
 
@@ -389,3 +414,77 @@ Appliqué à **tous** les workflows (`ci.yml`, `cd.yml`, `rollback.yml`, `securi
 PR ouvertes par Dependabot (non fusionnées à ce stade) :
 
 <!-- TODO : lister les PR Dependabot ouvertes + capture docs/captures/16-dependabot-pr.png -->
+
+## TP 3B – Pipeline de sécurité (`feat/pipeline-securite`)
+
+### Étape 7 – `security.yml` complet
+
+**Déclencheurs** : push sur `main`, pull request vers `main`, `schedule` hebdomadaire (`cron: "0 6 * * 1"`, chaque lundi à 6 h UTC) et `workflow_dispatch` (lancement manuel). Le déclenchement planifié est important : une nouvelle CVE peut être publiée sur une dépendance **sans que le code change**. Sans scan régulier, on ne la verrait qu'au prochain commit.
+
+Les 5 jobs tournent **en parallèle** (aucun `needs`) : un problème de dépendance n'empêche pas de voir les problèmes de code, et le pipeline reste rapide.
+
+| Job | Outil | Ce qu'il analyse | Configuration | Bloquant ? | Permissions |
+|---|---|---|---|---|---|
+| `secrets` | gitleaks | Tout l'historique Git | `fetch-depth: 0` | **Oui** | `contents: read` |
+| `sast` | Semgrep (conteneur `semgrep/semgrep`) | Code source | `--config p/python --config p/owasp-top-ten --sarif`, puis `upload-sarif` vers Code scanning | Non (rapport) | `contents: read`, `security-events: write` |
+| `bandit` | Bandit | Code Python (`app`, `wsgi.py`) | `--severity-level medium` | **Oui** | `contents: read` |
+| `sca` | pip-audit + Trivy | Dépendances (`requirements.txt`) | Trivy `fs`, `HIGH,CRITICAL`, `ignore-unfixed: true`, `exit-code: "1"` | **Oui** | `contents: read` |
+| `image` | Trivy + SBOM | Image Docker construite (Debian + Python + dépendances) | Mêmes seuils, SBOM CycloneDX archivé 90 jours | **Oui** | `contents: read` |
+
+Choix de configuration :
+- **Semgrep non bloquant** : sans l'option `--error`, `semgrep scan` renvoie toujours 0. Ses résultats sont envoyés au format **SARIF** dans **Security › Code scanning**, où chaque alerte est suivie (ouverte, corrigée, ignorée avec justification). `upload-sarif` est exécuté avec `if: always()`. Seul ce job reçoit `security-events: write`.
+- **Bandit `--severity-level medium`** : il applique la règle **R4** de la PSSI (« anomalies de sévérité moyenne ou supérieure bloquantes »). Les alertes B105 (sévérité *Low*) sont affichées sans bloquer.
+- **`ignore-unfixed: true`** : seules les vulnérabilités **qui ont un correctif** font échouer le job, ce qui correspond à la règle **R3** (« vulnérabilité haute ou critique *disposant d'un correctif* »). Bloquer sur une faille sans correctif empêcherait toute livraison, sans action possible de l'équipe.
+- **Scan de l'image en plus du scan des dépendances** : le scan `fs` ne voit que `requirements.txt`. Le scan `image` voit aussi les paquets du système (Debian de `python:3.12-slim`) et l'interpréteur Python réellement livrés (règle **R5**).
+- **SBOM généré avant le scan bloquant** : l'inventaire CycloneDX est archivé (`upload-artifact`, `retention-days: 90`) même si le scan échoue ensuite. La preuve de la règle **R6** existe pour chaque build, et la durée de 90 jours répond à la règle **R10**.
+- Toutes les actions sont épinglées par SHA : `github/codeql-action/upload-sarif` (v3.39.7) et `aquasecurity/trivy-action` (v0.36.0) s'ajoutent à la liste du TP 3A.
+
+### Étape 8 – Contrôles obligatoires et problèmes détectés
+
+Status checks ajoutés au ruleset `main` : `Secrets (gitleaks)`, `Bandit`, `SCA (pip-audit + Trivy)` et `Image (Trivy + SBOM)`. Le job `SAST (Semgrep)` n'est pas requis, car c'est un rapport.
+
+<!-- TODO : capture du ruleset avec les nouveaux status checks → docs/captures/20-ruleset-checks-securite.png -->
+
+Lancé sur le code actuel, le workflow **échoue**, comme attendu :
+
+<!-- TODO : capture du run Security en échec → docs/captures/21-security-echec.png -->
+
+#### Bandit (`--severity-level medium`) – 3 problèmes bloquants
+
+| Outil | Règle | Fichier | Sévérité / confiance | Problème |
+|---|---|---|---|---|
+| Bandit | B104 `hardcoded_bind_all_interfaces` (CWE-605) | `wsgi.py:6` | Medium / Medium | `app.run(host="0.0.0.0", port=8000, debug=True)` : serveur de développement exposé sur toutes les interfaces, avec le **débogueur Werkzeug** actif, qui permet d'exécuter du code à distance |
+| Bandit | B608 `hardcoded_sql_expressions` (CWE-89) | `app/routes.py:74` | Medium / Low | Requête construite par concaténation : `"... LIKE '%" + q + "%'"`, donc **injection SQL** via `?q=` |
+| Bandit | B506 `yaml_load` (CWE-20) | `app/routes.py:82` | Medium / High | `yaml.load(..., Loader=yaml.Loader)` : **désérialisation non sûre**. Un document `!!python/object/apply:os.system` exécute une commande sur le serveur |
+
+Les deux alertes B105 (`app/config.py`) ont disparu, puisque les secrets ont été externalisés au TP 3A.
+
+#### pip-audit (`requirements.txt`) – 14 vulnérabilités dans 4 paquets
+
+| Paquet | Version | Identifiant | CVE | Corrigé en | Résumé |
+|---|---|---|---|---|---|
+| Flask | 3.0.3 | PYSEC-2026-2151 | CVE-2026-27205 | 3.1.3 | En-tête `Vary: Cookie` absent lors de l'accès à la session : risque de mise en cache d'une réponse personnelle |
+| Werkzeug | 3.0.3 | PYSEC-2026-1860 / PYSEC-2026-3417 | CVE-2024-49767 | 3.0.6 | Épuisement des ressources lors de l'analyse de `multipart/form-data` (déni de service) |
+| Werkzeug | 3.0.3 | PYSEC-2026-2045 | CVE-2024-49766 | 3.0.6 | `safe_join` contournable avec des chemins UNC (Windows, Python < 3.11) |
+| Werkzeug | 3.0.3 | PYSEC-2026-2046 | CVE-2025-66221 | 3.1.4 | `safe_join` accepte des noms de périphériques Windows |
+| Werkzeug | 3.0.3 | PYSEC-2026-2044 | CVE-2026-21860 | 3.1.5 | Idem, variante avec extension |
+| Werkzeug | 3.0.3 | PYSEC-2026-2320 | CVE-2026-27199 | 3.1.6 | Idem, variante précédée d'un chemin |
+| Werkzeug | 3.0.3 | PYSEC-2026-4312 | CVE-2026-102598 | 3.1.9 | Idem, nouvelle variante |
+| Jinja2 | 3.1.4 | PYSEC-2026-1475 | CVE-2024-56326 | 3.1.5 | Évasion du bac à sable via `str.format` |
+| Jinja2 | 3.1.4 | PYSEC-2026-1472 | CVE-2024-56201 | 3.1.5 | Exécution de code si l'attaquant contrôle le contenu et le nom du template |
+| Jinja2 | 3.1.4 | PYSEC-2026-1471 | CVE-2025-27516 | 3.1.6 | Évasion du bac à sable via le filtre `\|attr` |
+| requests | 2.31.0 | PYSEC-2026-1873 | CVE-2024-35195 | 2.32.0 | `verify=False` conservé pour toute la session : vérification TLS désactivée |
+| requests | 2.31.0 | PYSEC-2026-1872 | CVE-2024-47081 | 2.32.4 | Fuite des identifiants `.netrc` à cause d'une mauvaise analyse d'URL |
+| requests | 2.31.0 | PYSEC-2026-2275 | CVE-2026-25645 | 2.33.0 | Chemin temporaire prévisible dans `extract_zipped_paths()` |
+
+`gunicorn 22.0.0` et `PyYAML 6.0.2` : aucune vulnérabilité connue. Le problème YAML vient de l'**usage** de `yaml.load`, pas de la bibliothèque. C'est pour ça que pip-audit ne le voit pas et que Bandit le voit : SCA et SAST sont complémentaires.
+
+pip-audit ne donne pas la sévérité. Celle-ci est fournie par Trivy, qui ne retient que les vulnérabilités `HIGH` et `CRITICAL` :
+
+#### Trivy `fs` et Trivy `image` – vulnérabilités HIGH / CRITICAL avec correctif
+
+<!-- TODO : reporter depuis les logs des jobs « SCA » et « Image » : paquet, CVE, sévérité, version corrigée (+ paquets Debian pour l'image) -->
+
+#### Semgrep – Security › Code scanning
+
+<!-- TODO : reporter les alertes de Security › Code scanning (règle, fichier, sévérité) + capture docs/captures/22-code-scanning.png -->
