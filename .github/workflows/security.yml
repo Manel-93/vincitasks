@@ -116,6 +116,7 @@ jobs:
           scan-ref: .
           severity: HIGH,CRITICAL
           ignore-unfixed: true
+          trivyignores: .trivyignore # exceptions documentées, 30 jours max (R8)
           exit-code: "1"
 
   # --- Image : scan Trivy de l'image construite + SBOM CycloneDX (bloquant, règles R5 et R6) ---
@@ -156,4 +157,5 @@ jobs:
           image-ref: vincitasks:scan
           severity: HIGH,CRITICAL
           ignore-unfixed: true
+          trivyignores: .trivyignore # exceptions documentées, 30 jours max (R8)
           exit-code: "1"
