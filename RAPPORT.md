@@ -640,12 +640,18 @@ Légende : ✅ couverte · ⚠️ partiellement couverte · ❌ **non couverte**
 |---|---|---|
 | Déclencheurs | `workflow_run` (`workflows: [CD]`, `types: [completed]`) + `workflow_dispatch` | Scanner chaque version livrée par le CD, ou à la demande |
 | Condition | `if: workflow_dispatch` **ou** `workflow_run.conclusion == 'success'` | Inutile de scanner une version qui n'a pas pu être construite ou déployée |
-| Code scanné | `checkout` sur `github.event.workflow_run.head_sha` | On scanne **exactement le commit livré** par le CD, et non le dernier commit de `main`, qui a pu avancer entre-temps |
+| Code scanné | `checkout` par défaut (dernier commit de `main`) | Voir l'alerte Semgrep ci-dessous : ne pas exécuter le code du workflow déclencheur avec les droits du dépôt |
 | Recette simulée | `docker build` (`APP_VERSION=dast`), `scripts/deploy.sh dast`, `scripts/smoke-test.sh dast`, puis `POST /tasks` | Mêmes scripts qu'au jour 2. Le test de fumée garantit que ZAP attaque une application **démarrée**. La tâche créée donne à ZAP une réponse contenant des données |
 | Scan | `zap-baseline.py -t http://localhost:8000/tasks -c zap-rules.tsv -r zap-rapport.html -J zap-rapport.json -I` | Scan **passif** (aucune attaque active, durée courte) : `FAIL` fait échouer le job, `WARN` est signalé sans bloquer (`-I`), `IGNORE` est masqué |
 | Image ZAP | `ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1…` (tag `stable` au 2026-12-18) | Même politique que pour les actions (étape 5 du jour 3) : le tag `stable` est reconstruit régulièrement, le digest est immuable |
 | Rapports | `upload-artifact` (`if: always()`, `retention-days: 90`) | Le rapport est disponible **même si le scan échoue**, c'est justement là qu'il est utile. C'est la preuve de R9, conservée 90 jours (R10) |
 | Sécurité du workflow | `permissions: {}` puis `contents: read` ; `persist-credentials: false` ; `timeout-minutes: 15` ; `concurrency` | Moindre privilège (R7). Un scan bloqué ne consomme pas 6 h de runner. Un nouveau CD annule le scan devenu obsolète |
+
+**Alerte Semgrep sur notre propre workflow** : la première version de `dast.yml` faisait `checkout` avec `ref: ${{ github.event.workflow_run.head_sha }}`, pour scanner exactement le commit livré. Sur la PR #27, le job SAST (Semgrep) a levé l'alerte `yaml.github-actions.security.workflow-run-target-code-checkout`, publiée comme commentaire de revue par `github-advanced-security`. La règle *Require conversation resolution* du ruleset a alors **bloqué la fusion**.
+- **Le risque** : un workflow `workflow_run` s'exécute dans le contexte du dépôt (jetons, secrets, cache). S'il récupère et exécute le code du workflow déclencheur, et que celui-ci tournait sur la PR d'un fork, un attaquant ferait exécuter son code avec ces droits.
+- **Dans notre cas**, ce n'était pas exploitable, puisque le CD ne tourne que sur `main` et sur les tags. Mais la configuration le deviendrait dès qu'un déclencheur `pull_request` serait ajouté au CD.
+- **La décision** : corriger plutôt que créer une exception. La ligne `ref:` est supprimée : le checkout par défaut d'un `workflow_run` prend le dernier commit de la branche par défaut. Le compromis est faible : si `main` avance pendant le CD, on scanne un commit légèrement plus récent que celui livré.
+- **Ce que ça montre** : les contrôles du jour 3 s'appliquent aussi au code du pipeline lui-même. Le SAST a détecté une faiblesse dans le workflow de sécurité qu'on venait d'écrire, et le ruleset a empêché qu'elle arrive sur `main`.
 
 **Contrainte GitHub** : un workflow déclenché par `workflow_run` ou `workflow_dispatch` n'est pris en compte que **s'il existe sur la branche par défaut** (`main`). Le DAST ne pourra donc être lancé qu'une fois `dast.yml` fusionné dans `main`.
 

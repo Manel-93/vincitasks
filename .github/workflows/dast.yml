@@ -29,12 +29,12 @@ jobs:
       contents: read
 
     steps:
-      # Sur workflow_run, on scanne exactement le commit que le CD vient de livrer.
-      # Le CD ne se déclenche que sur main et sur les tags : ce code a déjà été relu.
+      # Pas de « ref: workflow_run.head_sha » : un workflow_run tourne avec les droits du dépôt,
+      # il ne doit pas exécuter le code du workflow déclencheur (alerte Semgrep
+      # workflow-run-target-code-checkout). Le checkout par défaut prend le dernier commit de main.
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       # Recette simulée, comme au jour 2 : même Dockerfile, même script de déploiement.
